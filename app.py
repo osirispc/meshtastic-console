@@ -11,6 +11,8 @@ WEB_PORT = 8420
 MAX_MESSAGES = 50
 MAX_EVENTS = 100
 DB_PATH = Path("/home/osirisortiz/projects/meshtastic-console/meshtastic_console.db")
+SIGHTING_MIN_SECONDS = 900  # 15 minutes
+SNR_CHANGE_THRESHOLD = 3.0
 
 app = Flask(__name__)
 
@@ -392,7 +394,7 @@ HTML = r"""
       <div class="card">
         <div class="label">Node Sightings</div>
         <div class="value" id="stat-archived-sightings">{{ stats.archived_sightings }}</div>
-        <div class="tiny">Saved node observations</div>
+        <div class="tiny">Meaningful saved sightings</div>
       </div>
     </div>
 
@@ -658,7 +660,7 @@ HTML = r"""
         'sightings-feed',
         sightings,
         'No node sightings archived yet.',
-        'Sightings are recorded when the console observes nodes.',
+        'Sightings are recorded when the console observes meaningful node changes.',
         s => `
           <div class="feed-item">
             <div class="feed-time">${escapeHtml(s.seen_at)}</div>
@@ -744,7 +746,45 @@ HTML = r"""
     }
 
     renderInitial(initialState);
-    setInterval(refreshState, 10000);
+    async function refreshLive() {
+      try {
+        const response = await fetch('/api/live', { cache: 'no-store' });
+        if (!response.ok) return;
+        const live = await response.json();
+
+        renderMessages(live.messages);
+        renderHistory(live.history_messages);
+        renderEvents(live.events);
+        renderEventHistory(live.history_events);
+      } catch (err) {
+        console.error('Live refresh failed', err);
+      }
+    }
+
+setInterval(refreshLive, 3000);
+setInterval(refreshState, 10000);
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
   </script>
 </body>
 </html>
@@ -791,6 +831,19 @@ def init_db():
                 longitude TEXT NOT NULL,
                 last_heard TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS node_latest (
+                node_id TEXT PRIMARY KEY,
+                updated_at TEXT NOT NULL,
+                long_name TEXT NOT NULL,
+                short_name TEXT NOT NULL,
+                model TEXT NOT NULL,
+                snr TEXT NOT NULL,
+                hops TEXT NOT NULL,
+                latitude TEXT NOT NULL,
+                longitude TEXT NOT NULL,
+                last_heard TEXT NOT NULL
+            );
             """)
             conn.commit()
         finally:
@@ -827,6 +880,121 @@ def db_insert_event(title, detail=""):
             conn.close()
 
 
+def parse_dt(value):
+    if not value:
+        return None
+    try:
+        return datetime.strptime(value, "%Y-%m-%d %H:%M:%S")
+    except Exception:
+        return None
+
+
+def parse_float(value):
+    try:
+        if value in (None, "", "N/A"):
+            return None
+        return float(value)
+    except Exception:
+        return None
+
+
+def should_record_sighting(previous, current):
+    if previous is None:
+        return True
+
+    prev_time = parse_dt(previous["updated_at"])
+    now_time = datetime.now()
+    if prev_time is None:
+        return True
+
+    age_seconds = (now_time - prev_time).total_seconds()
+
+    prev_hops = str(previous["hops"])
+    curr_hops = str(current["hops"])
+    if prev_hops != curr_hops:
+        return True
+
+    prev_lat = str(previous["latitude"])
+    curr_lat = str(current["latitude"])
+    prev_lon = str(previous["longitude"])
+    curr_lon = str(current["longitude"])
+    if prev_lat != curr_lat or prev_lon != curr_lon:
+        return True
+
+    prev_last_heard = str(previous["last_heard"])
+    curr_last_heard = str(current["last_heard"])
+    if prev_last_heard != curr_last_heard:
+        return True
+
+    prev_snr = parse_float(previous["snr"])
+    curr_snr = parse_float(current["snr"])
+    if prev_snr is not None and curr_snr is not None:
+        if abs(curr_snr - prev_snr) >= SNR_CHANGE_THRESHOLD:
+            return True
+    elif prev_snr != curr_snr:
+        return True
+
+    if age_seconds >= SIGHTING_MIN_SECONDS:
+        return True
+
+    return False
+
+
+def db_upsert_latest_node(node_row):
+    with db_lock:
+        conn = get_db()
+        try:
+            conn.execute(
+                """
+                INSERT INTO node_latest
+                (node_id, updated_at, long_name, short_name, model, snr, hops, latitude, longitude, last_heard)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(node_id) DO UPDATE SET
+                    updated_at=excluded.updated_at,
+                    long_name=excluded.long_name,
+                    short_name=excluded.short_name,
+                    model=excluded.model,
+                    snr=excluded.snr,
+                    hops=excluded.hops,
+                    latitude=excluded.latitude,
+                    longitude=excluded.longitude,
+                    last_heard=excluded.last_heard
+                """,
+                (
+                    str(node_row["id"]),
+                    now_str(),
+                    str(node_row["name"]),
+                    str(node_row["short"]),
+                    str(node_row["model"]),
+                    str(node_row["snr"]),
+                    str(node_row["hops"]),
+                    str(node_row["lat_display"]),
+                    str(node_row["lon_display"]),
+                    str(node_row["last_heard"]),
+                ),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+
+def db_get_latest_node(node_id):
+    with db_lock:
+        conn = get_db()
+        try:
+            row = conn.execute(
+                """
+                SELECT node_id, updated_at, long_name, short_name, model, snr, hops, latitude, longitude, last_heard
+                FROM node_latest
+                WHERE node_id = ?
+                """,
+                (node_id,),
+            ).fetchone()
+            return dict(row) if row else None
+        finally:
+            conn.close()
+
+
 def db_insert_node_sighting(node_row):
     with db_lock:
         conn = get_db()
@@ -853,6 +1021,36 @@ def db_insert_node_sighting(node_row):
             conn.commit()
         finally:
             conn.close()
+
+
+def record_node_sighting_if_needed(node_row):
+    node_id = str(node_row["id"])
+    if node_id in ("", "N/A"):
+        return
+
+    previous = db_get_latest_node(node_id)
+    current = {
+        "id": node_id,
+        "name": str(node_row["name"]),
+        "short": str(node_row["short"]),
+        "model": str(node_row["model"]),
+        "snr": str(node_row["snr"]),
+        "hops": str(node_row["hops"]),
+        "latitude": str(node_row["lat_display"]),
+        "longitude": str(node_row["lon_display"]),
+        "last_heard": str(node_row["last_heard"]),
+    }
+
+    if should_record_sighting(previous, {
+        "hops": current["hops"],
+        "latitude": current["latitude"],
+        "longitude": current["longitude"],
+        "last_heard": current["last_heard"],
+        "snr": current["snr"],
+    } if previous else current):
+        db_insert_node_sighting(node_row)
+
+    db_upsert_latest_node(node_row)
 
 
 def db_recent_messages(limit=50):
@@ -982,7 +1180,27 @@ def packet_handler(packet, interface):
         except Exception:
             pass
 
-        if text:
+        if portnum == "TEXT_MESSAGE_APP":
+            if not text:
+                try:
+                    payload = decoded.get("payload", b"")
+                    if isinstance(payload, bytes):
+                        text = payload.decode("utf-8", errors="ignore")
+                    else:
+                        text = str(payload)
+                except Exception:
+                    text = "<decode error>"
+
+            add_message(
+                text=text or "<empty>",
+                from_name=from_name,
+                channel=str(packet.get("channel", 0)),
+                kind="INBOUND_TEXT",
+                persist=True,
+            )
+            add_event("MESSAGE RECEIVED", f"{from_name}: {text or '<empty>'}")
+
+        elif text:
             add_message(
                 text=text,
                 from_name=from_name,
@@ -991,12 +1209,16 @@ def packet_handler(packet, interface):
                 persist=True,
             )
             add_event("MESSAGE RECEIVED", f"{from_name}: {text}")
+
         elif portnum == "TELEMETRY_APP":
             add_event("TELEMETRY", f"Telemetry received from {from_name}")
+
         elif portnum == "POSITION_APP":
             add_event("POSITION", f"Position update received from {from_name}")
+
         elif portnum == "NODEINFO_APP":
             add_event("NODE INFO", f"Node update received from {from_name}")
+
     except Exception as exc:
         add_event("HANDLER WARNING", str(exc))
 
@@ -1078,7 +1300,7 @@ def build_state():
                 })
 
         for row in rows[:25]:
-            db_insert_node_sighting(row)
+            record_node_sighting_if_needed(row)
 
     except Exception as exc:
         add_event("STATE ERROR", str(exc))
@@ -1140,6 +1362,50 @@ def api_state():
     return jsonify(build_state())
 
 
+
+
+
+
+
+
+@app.route("/api/live")
+def api_live():
+    state = build_state()
+    return jsonify({
+        "messages": state["messages"],
+        "history_messages": state["history_messages"],
+        "events": state["events"],
+        "history_events": state["history_events"],
+        "refreshed": state["refreshed"],
+    })
+
+
+
+    
+
+@app.route("/test_inbound")
+def test_inbound():
+    text = "SIMULATED: Cyberdeck, do you copy?"
+    from_name = "TEST_NODE"
+
+    add_message(
+        text=text,
+        from_name=from_name,
+        channel="0",
+        kind="INBOUND_TEXT",
+        persist=True,
+    )
+    add_event("MESSAGE RECEIVED", f"{from_name}: {text}")
+    return {"status": "ok", "message": text}
+
+
+
+
+
+
+
+
+
 @app.route("/send", methods=["POST"])
 def send_message():
     destination = (request.form.get("destination") or "").strip()
@@ -1187,3 +1453,5 @@ if __name__ == "__main__":
     health_thread.start()
 
     app.run(host="0.0.0.0", port=WEB_PORT, debug=False)
+
+ 
