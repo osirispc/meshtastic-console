@@ -90,7 +90,7 @@ HTML = r"""
     }
 
     .wrap {
-      width: min(1500px, calc(100% - 32px));
+      width: min(1550px, calc(100% - 32px));
       margin: 18px auto 40px;
       position: relative;
       z-index: 1;
@@ -164,7 +164,7 @@ HTML = r"""
     .cards {
       grid-column: span 12;
       display: grid;
-      grid-template-columns: repeat(6, 1fr);
+      grid-template-columns: repeat(8, 1fr);
       gap: 16px;
     }
 
@@ -198,6 +198,7 @@ HTML = r"""
     .left { grid-column: span 7; }
     .right { grid-column: span 5; }
     .messages { grid-column: span 12; }
+    .half { grid-column: span 6; }
 
     table {
       width: 100%;
@@ -325,9 +326,9 @@ HTML = r"""
       line-height: 1.5;
     }
 
-    @media (max-width: 1100px) {
-      .cards { grid-template-columns: repeat(2, 1fr); }
-      .left, .right, .messages { grid-column: span 12; }
+    @media (max-width: 1300px) {
+      .cards { grid-template-columns: repeat(4, 1fr); }
+      .left, .right, .messages, .half { grid-column: span 12; }
     }
 
     @media (max-width: 700px) {
@@ -382,6 +383,16 @@ HTML = r"""
         <div class="label">Message Archive</div>
         <div class="value" id="stat-archived-messages">{{ stats.archived_messages }}</div>
         <div class="tiny">Saved to persistent DB</div>
+      </div>
+      <div class="card">
+        <div class="label">Event Archive</div>
+        <div class="value" id="stat-archived-events">{{ stats.archived_events }}</div>
+        <div class="tiny">Persistent system events</div>
+      </div>
+      <div class="card">
+        <div class="label">Node Sightings</div>
+        <div class="value" id="stat-archived-sightings">{{ stats.archived_sightings }}</div>
+        <div class="tiny">Saved node observations</div>
       </div>
     </div>
 
@@ -445,14 +456,24 @@ HTML = r"""
         </div>
       </div>
 
-      <div class="panel messages">
+      <div class="panel half">
         <h2>RECENT MESSAGE TRAFFIC</h2>
         <div class="feed" id="messages-feed"></div>
       </div>
 
-      <div class="panel messages">
+      <div class="panel half">
         <h2>PERSISTENT MESSAGE HISTORY</h2>
         <div class="feed" id="history-feed"></div>
+      </div>
+
+      <div class="panel half">
+        <h2>PERSISTENT EVENT ARCHIVE</h2>
+        <div class="feed" id="event-history-feed"></div>
+      </div>
+
+      <div class="panel half">
+        <h2>PERSISTENT NODE SIGHTINGS</h2>
+        <div class="feed" id="sightings-feed"></div>
       </div>
     </div>
   </div>
@@ -616,6 +637,46 @@ HTML = r"""
       );
     }
 
+    function renderEventHistory(events) {
+      renderFeed(
+        'event-history-feed',
+        events,
+        'No persistent event history yet.',
+        '',
+        e => `
+          <div class="feed-item">
+            <div class="feed-time">${escapeHtml(e.created_at)}</div>
+            <div class="feed-main">${escapeHtml(e.title)}</div>
+            ${e.detail ? `<div class="feed-sub">${escapeHtml(e.detail)}</div>` : ""}
+          </div>
+        `
+      );
+    }
+
+    function renderSightings(sightings) {
+      renderFeed(
+        'sightings-feed',
+        sightings,
+        'No node sightings archived yet.',
+        'Sightings are recorded when the console observes nodes.',
+        s => `
+          <div class="feed-item">
+            <div class="feed-time">${escapeHtml(s.seen_at)}</div>
+            <div class="feed-main">${escapeHtml(s.long_name)} (${escapeHtml(s.short_name)})</div>
+            <div class="feed-sub">
+              ID: ${escapeHtml(s.node_id)} |
+              Model: ${escapeHtml(s.model)} |
+              SNR: ${escapeHtml(s.snr)} |
+              Hops: ${escapeHtml(s.hops)} |
+              Lat: ${escapeHtml(s.latitude)} |
+              Lon: ${escapeHtml(s.longitude)} |
+              Last Heard: ${escapeHtml(s.last_heard)}
+            </div>
+          </div>
+        `
+      );
+    }
+
     function renderDestinationOptions(sendableNodes) {
       const select = document.getElementById('destination');
       const currentValue = select.value;
@@ -637,6 +698,8 @@ HTML = r"""
       document.getElementById('stat-mapped-nodes').textContent = stats.mapped_nodes;
       document.getElementById('stat-recent-messages').textContent = stats.recent_messages;
       document.getElementById('stat-archived-messages').textContent = stats.archived_messages;
+      document.getElementById('stat-archived-events').textContent = stats.archived_events;
+      document.getElementById('stat-archived-sightings').textContent = stats.archived_sightings;
     }
 
     function updateHeader(state) {
@@ -658,6 +721,8 @@ HTML = r"""
         renderMessages(state.messages);
         renderHistory(state.history_messages);
         renderEvents(state.events);
+        renderEventHistory(state.history_events);
+        renderSightings(state.history_sightings);
         renderDestinationOptions(state.sendable_nodes);
         renderMap(state.map_nodes, true);
       } catch (err) {
@@ -672,6 +737,8 @@ HTML = r"""
       renderMessages(state.messages);
       renderHistory(state.history_messages);
       renderEvents(state.events);
+      renderEventHistory(state.history_events);
+      renderSightings(state.history_sightings);
       renderDestinationOptions(state.sendable_nodes);
       renderMap(state.map_nodes, false);
     }
@@ -806,11 +873,50 @@ def db_recent_messages(limit=50):
             conn.close()
 
 
-def db_message_count():
+def db_recent_events(limit=50):
     with db_lock:
         conn = get_db()
         try:
-            row = conn.execute("SELECT COUNT(*) AS count FROM messages").fetchone()
+            rows = conn.execute(
+                """
+                SELECT created_at, title, detail
+                FROM events
+                ORDER BY id DESC
+                LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+            return [dict(row) for row in rows]
+        finally:
+            conn.close()
+
+
+def db_recent_sightings(limit=50):
+    with db_lock:
+        conn = get_db()
+        try:
+            rows = conn.execute(
+                """
+                SELECT seen_at, node_id, long_name, short_name, model, snr, hops, latitude, longitude, last_heard
+                FROM node_sightings
+                ORDER BY id DESC
+                LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+            return [dict(row) for row in rows]
+        finally:
+            conn.close()
+
+
+def db_count(table_name):
+    allowed = {"messages", "events", "node_sightings"}
+    if table_name not in allowed:
+        return 0
+    with db_lock:
+        conn = get_db()
+        try:
+            row = conn.execute(f"SELECT COUNT(*) AS count FROM {table_name}").fetchone()
             return row["count"] if row else 0
         finally:
             conn.close()
@@ -993,7 +1099,8 @@ def build_state():
     best_snr = f"{best_snr_value} dB" if best_snr_value is not None else "N/A"
 
     history_messages = db_recent_messages(limit=50)
-    archived_messages = db_message_count()
+    history_events = db_recent_events(limit=50)
+    history_sightings = db_recent_sightings(limit=50)
 
     stats = {
         "total_nodes": len(rows),
@@ -1001,7 +1108,9 @@ def build_state():
         "best_snr": best_snr,
         "mapped_nodes": mapped_nodes,
         "recent_messages": len(recent_messages),
-        "archived_messages": archived_messages,
+        "archived_messages": db_count("messages"),
+        "archived_events": db_count("events"),
+        "archived_sightings": db_count("node_sightings"),
     }
 
     return {
@@ -1015,6 +1124,8 @@ def build_state():
         "stats": stats,
         "map_nodes": map_nodes,
         "history_messages": history_messages,
+        "history_events": history_events,
+        "history_sightings": history_sightings,
     }
 
 
