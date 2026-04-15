@@ -25,7 +25,14 @@ HTML = r"""
   <meta charset="utf-8">
   <title>Meshtastic Cyberdeck Console</title>
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta http-equiv="refresh" content="15">
+  <meta http-equiv="refresh" content="20">
+
+  <link
+    rel="stylesheet"
+    href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"
+    crossorigin=""
+  />
+
   <style>
     :root {
       --bg: #07110a;
@@ -191,27 +198,15 @@ HTML = r"""
     }
 
     .left {
-      grid-column: span 8;
+      grid-column: span 7;
     }
 
     .right {
-      grid-column: span 4;
+      grid-column: span 5;
     }
 
     .messages {
       grid-column: span 12;
-    }
-
-    .map-placeholder {
-      min-height: 180px;
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      text-align: center;
-      color: var(--text-dim);
-      border: 1px dashed var(--line-soft);
-      background: rgba(5, 12, 7, 0.55);
-      padding: 16px;
     }
 
     table {
@@ -232,6 +227,7 @@ HTML = r"""
       color: var(--text-strong);
       position: sticky;
       top: 0;
+      z-index: 2;
     }
 
     tr:nth-child(even) {
@@ -324,19 +320,29 @@ HTML = r"""
       filter: brightness(1.1);
     }
 
-    .ok {
-      color: var(--good);
-    }
-
-    .warn {
-      color: var(--warn);
-    }
-
-    .bad {
-      color: var(--bad);
-    }
-
     .footer-note {
+      margin-top: 10px;
+      color: var(--text-dim);
+      font-size: 12px;
+      line-height: 1.5;
+    }
+
+    #map {
+      width: 100%;
+      height: 430px;
+      border: 1px solid var(--line-soft);
+      background: #081008;
+    }
+
+    .leaflet-popup-content-wrapper,
+    .leaflet-popup-tip {
+      background: #0d1710;
+      color: #cffff0;
+      border: 1px solid #24552f;
+      box-shadow: 0 0 18px rgba(77,255,136,0.12);
+    }
+
+    .map-note {
       margin-top: 10px;
       color: var(--text-dim);
       font-size: 12px;
@@ -411,34 +417,10 @@ HTML = r"""
 
     <div class="grid" style="margin-top:16px;">
       <div class="panel left">
-        <h2>NODE GRID</h2>
-        <div class="table-wrap">
-          <table>
-            <thead>
-              <tr>
-                <th>Name</th>
-                <th>Short</th>
-                <th>ID</th>
-                <th>Model</th>
-                <th>SNR</th>
-                <th>Hops</th>
-                <th>Last Heard</th>
-              </tr>
-            </thead>
-            <tbody>
-              {% for n in nodes %}
-              <tr>
-                <td>{{ n.name }}</td>
-                <td>{{ n.short }}</td>
-                <td>{{ n.id }}</td>
-                <td>{{ n.model }}</td>
-                <td>{{ n.snr }}</td>
-                <td>{{ n.hops }}</td>
-                <td>{{ n.last_heard }}</td>
-              </tr>
-              {% endfor %}
-            </tbody>
-          </table>
+        <h2>TACTICAL MAP</h2>
+        <div id="map"></div>
+        <div class="map-note">
+          Nodes with valid coordinates are plotted here. Some mesh nodes do not publish position, and some positions may be stale.
         </div>
       </div>
 
@@ -481,9 +463,45 @@ HTML = r"""
             {% endfor %}
           {% else %}
             <div class="feed-item">
-              <div class="feed-main warn">No recent events in memory.</div>
+              <div class="feed-main">No recent events in memory.</div>
             </div>
           {% endif %}
+        </div>
+      </div>
+
+      <div class="panel messages">
+        <h2>NODE GRID</h2>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Name</th>
+                <th>Short</th>
+                <th>ID</th>
+                <th>Model</th>
+                <th>SNR</th>
+                <th>Hops</th>
+                <th>Latitude</th>
+                <th>Longitude</th>
+                <th>Last Heard</th>
+              </tr>
+            </thead>
+            <tbody>
+              {% for n in nodes %}
+              <tr>
+                <td>{{ n.name }}</td>
+                <td>{{ n.short }}</td>
+                <td>{{ n.id }}</td>
+                <td>{{ n.model }}</td>
+                <td>{{ n.snr }}</td>
+                <td>{{ n.hops }}</td>
+                <td>{{ n.lat_display }}</td>
+                <td>{{ n.lon_display }}</td>
+                <td>{{ n.last_heard }}</td>
+              </tr>
+              {% endfor %}
+            </tbody>
+          </table>
         </div>
       </div>
 
@@ -500,22 +518,76 @@ HTML = r"""
             {% endfor %}
           {% else %}
             <div class="feed-item">
-              <div class="feed-main warn">No messages captured yet in this web session.</div>
+              <div class="feed-main">No messages captured yet in this web session.</div>
               <div class="feed-sub">Keep the console running and incoming traffic will appear here.</div>
             </div>
           {% endif %}
         </div>
       </div>
-
-      <div class="panel messages">
-        <h2>TACTICAL MAP PANEL</h2>
-        <div class="map-placeholder">
-          MAP PHASE COMING NEXT.<br><br>
-          THIS PANEL WILL SHOW NODE COORDINATES, POSITION MARKERS, AND LAST-HEARD DATA FOR ANY NODE REPORTING LOCATION.
-        </div>
-      </div>
     </div>
   </div>
+
+  <script
+    src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"
+    crossorigin=""
+  ></script>
+
+  <script>
+    const mapNodes = {{ map_nodes | tojson }};
+    const defaultCenter = [41.4993, -81.6944];
+    const map = L.map('map', {
+      zoomControl: true
+    }).setView(defaultCenter, 10);
+
+    L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+      attribution: '&copy; OpenStreetMap contributors',
+      maxZoom: 19
+    }).addTo(map);
+
+    const bounds = [];
+
+    function markerColor(hops) {
+      if (hops === 0) return '#75ff9b';
+      if (hops === 1) return '#b4ff6a';
+      if (hops === 2) return '#ffd166';
+      return '#ff8c69';
+    }
+
+    mapNodes.forEach(node => {
+      if (typeof node.lat === 'number' && typeof node.lon === 'number') {
+        const color = markerColor(node.hops);
+        const marker = L.circleMarker([node.lat, node.lon], {
+          radius: 7,
+          color: color,
+          fillColor: color,
+          fillOpacity: 0.75,
+          weight: 1
+        }).addTo(map);
+
+        const snr = node.snr === null || node.snr === undefined ? 'N/A' : node.snr;
+        const hops = node.hops === null || node.hops === undefined ? 'N/A' : node.hops;
+
+        marker.bindPopup(`
+          <div style="font-family: monospace; min-width: 180px;">
+            <div style="font-weight: bold; margin-bottom: 6px;">${node.name || 'Unknown Node'}</div>
+            <div>ID: ${node.id || 'N/A'}</div>
+            <div>Model: ${node.model || 'N/A'}</div>
+            <div>SNR: ${snr}</div>
+            <div>Hops: ${hops}</div>
+            <div>Last Heard: ${node.last_heard || 'N/A'}</div>
+            <div>Lat: ${node.lat}</div>
+            <div>Lon: ${node.lon}</div>
+          </div>
+        `);
+
+        bounds.push([node.lat, node.lon]);
+      }
+    });
+
+    if (bounds.length > 0) {
+      map.fitBounds(bounds, { padding: [30, 30] });
+    }
+  </script>
 </body>
 </html>
 """
@@ -557,11 +629,11 @@ def safe_datetime(ts):
 def get_iface():
     global iface
     with iface_lock:
-        if iface is None:
-            add_event("RADIO LINK", f"Opening serial interface on {PORT}")
-            iface = SerialInterface(PORT)
-            add_event("RADIO LINK", "Serial interface connected")
-        return iface
+      if iface is None:
+          add_event("RADIO LINK", f"Opening serial interface on {PORT}")
+          iface = SerialInterface(PORT)
+          add_event("RADIO LINK", "Serial interface connected")
+      return iface
 
 
 def packet_handler(packet, interface):
@@ -608,11 +680,11 @@ def ensure_listener():
 
 def background_health():
     while True:
-      try:
-          get_iface()
-      except Exception as exc:
-          add_event("RADIO ERROR", str(exc))
-      time.sleep(30)
+        try:
+            get_iface()
+        except Exception as exc:
+            add_event("RADIO ERROR", str(exc))
+        time.sleep(30)
 
 
 @app.route("/")
@@ -620,6 +692,7 @@ def index():
     connected = False
     rows = []
     sendable = []
+    map_nodes = []
 
     try:
         interface = get_iface()
@@ -635,7 +708,11 @@ def index():
             hops = node.get("hopsAway", "N/A")
             last_heard = safe_datetime(node.get("lastHeard"))
 
-            rows.append({
+            position = node.get("position", {}) or {}
+            lat = position.get("latitude")
+            lon = position.get("longitude")
+
+            row = {
                 "name": long_name,
                 "short": short_name,
                 "id": node_id,
@@ -643,9 +720,12 @@ def index():
                 "snr": snr,
                 "hops": hops,
                 "last_heard": last_heard,
-                "lat": node.get("position", {}).get("latitude"),
-                "lon": node.get("position", {}).get("longitude"),
-            })
+                "lat": lat,
+                "lon": lon,
+                "lat_display": f"{lat:.6f}" if isinstance(lat, (int, float)) else "N/A",
+                "lon_display": f"{lon:.6f}" if isinstance(lon, (int, float)) else "N/A",
+            }
+            rows.append(row)
 
             if node_id != "N/A":
                 sendable.append({
@@ -654,14 +734,28 @@ def index():
                     "short": short_name,
                 })
 
+            if isinstance(lat, (int, float)) and isinstance(lon, (int, float)):
+                map_nodes.append({
+                    "name": long_name,
+                    "short": short_name,
+                    "id": node_id,
+                    "model": model,
+                    "snr": snr if isinstance(snr, (int, float)) else None,
+                    "hops": hops if isinstance(hops, int) else None,
+                    "last_heard": last_heard,
+                    "lat": lat,
+                    "lon": lon,
+                })
+
     except Exception as exc:
         add_event("INDEX ERROR", str(exc))
 
     rows.sort(key=lambda x: (x["name"] or "").lower())
     sendable.sort(key=lambda x: (x["name"] or "").lower())
+    map_nodes.sort(key=lambda x: (x["name"] or "").lower())
 
     direct_nodes = sum(1 for r in rows if r["hops"] == 0)
-    mapped_nodes = sum(1 for r in rows if r["lat"] is not None and r["lon"] is not None)
+    mapped_nodes = len(map_nodes)
 
     best_snr_value = None
     for r in rows:
@@ -692,6 +786,7 @@ def index():
         messages=recent_messages[:],
         events=recent_events[:20],
         stats=stats,
+        map_nodes=map_nodes,
     )
 
 
