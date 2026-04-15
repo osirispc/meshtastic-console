@@ -1,4 +1,4 @@
-from flask import Flask, render_template_string, request, redirect, url_for
+from flask import Flask, render_template_string, request, redirect, url_for, jsonify
 from meshtastic.serial_interface import SerialInterface
 from datetime import datetime
 import threading
@@ -25,7 +25,6 @@ HTML = r"""
   <meta charset="utf-8">
   <title>Meshtastic Cyberdeck Console</title>
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta http-equiv="refresh" content="20">
 
   <link
     rel="stylesheet"
@@ -377,40 +376,40 @@ HTML = r"""
     <div class="topbar">
       <div class="titleblock">
         <h1>MESHTASTIC CYBERDECK CONSOLE</h1>
-        <div class="sub">
+        <div class="sub" id="subline">
           RADIO LINK {{ "ONLINE" if connected else "OFFLINE" }} :: PORT {{ port }} :: REFRESH {{ refreshed }}
         </div>
       </div>
       <div class="statuslamp">
         <span class="lamp"></span>
-        <span>{{ "CONNECTED TO RADIO" if connected else "RADIO OFFLINE" }}</span>
+        <span id="radio-status">{{ "CONNECTED TO RADIO" if connected else "RADIO OFFLINE" }}</span>
       </div>
     </div>
 
     <div class="cards">
       <div class="card">
         <div class="label">Known Nodes</div>
-        <div class="value">{{ stats.total_nodes }}</div>
+        <div class="value" id="stat-total-nodes">{{ stats.total_nodes }}</div>
         <div class="tiny">Known in local node database</div>
       </div>
       <div class="card">
         <div class="label">Direct Nodes</div>
-        <div class="value">{{ stats.direct_nodes }}</div>
+        <div class="value" id="stat-direct-nodes">{{ stats.direct_nodes }}</div>
         <div class="tiny">0 hops away</div>
       </div>
       <div class="card">
         <div class="label">Strongest Signal</div>
-        <div class="value">{{ stats.best_snr }}</div>
+        <div class="value" id="stat-best-snr">{{ stats.best_snr }}</div>
         <div class="tiny">Best reported SNR</div>
       </div>
       <div class="card">
         <div class="label">Mapped Nodes</div>
-        <div class="value">{{ stats.mapped_nodes }}</div>
+        <div class="value" id="stat-mapped-nodes">{{ stats.mapped_nodes }}</div>
         <div class="tiny">Nodes with coordinates</div>
       </div>
       <div class="card">
         <div class="label">Recent Messages</div>
-        <div class="value">{{ stats.recent_messages }}</div>
+        <div class="value" id="stat-recent-messages">{{ stats.recent_messages }}</div>
         <div class="tiny">In rolling local memory</div>
       </div>
     </div>
@@ -450,7 +449,7 @@ HTML = r"""
         </div>
 
         <h2 style="margin-top:18px;">SYSTEM EVENTS</h2>
-        <div class="feed">
+        <div class="feed" id="events-feed">
           {% if events %}
             {% for e in events %}
             <div class="feed-item">
@@ -486,7 +485,7 @@ HTML = r"""
                 <th>Last Heard</th>
               </tr>
             </thead>
-            <tbody>
+            <tbody id="nodes-body">
               {% for n in nodes %}
               <tr>
                 <td>{{ n.name }}</td>
@@ -507,7 +506,7 @@ HTML = r"""
 
       <div class="panel messages">
         <h2>RECENT MESSAGE TRAFFIC</h2>
-        <div class="feed">
+        <div class="feed" id="messages-feed">
           {% if messages %}
             {% for m in messages %}
             <div class="feed-item">
@@ -533,7 +532,7 @@ HTML = r"""
   ></script>
 
   <script>
-    const mapNodes = {{ map_nodes | tojson }};
+    const initialMapNodes = {{ map_nodes | tojson }};
     const defaultCenter = [41.4993, -81.6944];
     const map = L.map('map', {
       zoomControl: true
@@ -544,7 +543,8 @@ HTML = r"""
       maxZoom: 19
     }).addTo(map);
 
-    const bounds = [];
+    let mapLayerGroup = L.layerGroup().addTo(map);
+    let hasFitBounds = false;
 
     function markerColor(hops) {
       if (hops === 0) return '#75ff9b';
@@ -553,40 +553,177 @@ HTML = r"""
       return '#ff8c69';
     }
 
-    mapNodes.forEach(node => {
-      if (typeof node.lat === 'number' && typeof node.lon === 'number') {
-        const color = markerColor(node.hops);
-        const marker = L.circleMarker([node.lat, node.lon], {
-          radius: 7,
-          color: color,
-          fillColor: color,
-          fillOpacity: 0.75,
-          weight: 1
-        }).addTo(map);
+    function renderMap(nodes, preserveView = true) {
+      const currentCenter = map.getCenter();
+      const currentZoom = map.getZoom();
 
-        const snr = node.snr === null || node.snr === undefined ? 'N/A' : node.snr;
-        const hops = node.hops === null || node.hops === undefined ? 'N/A' : node.hops;
+      mapLayerGroup.clearLayers();
 
-        marker.bindPopup(`
-          <div style="font-family: monospace; min-width: 180px;">
-            <div style="font-weight: bold; margin-bottom: 6px;">${node.name || 'Unknown Node'}</div>
-            <div>ID: ${node.id || 'N/A'}</div>
-            <div>Model: ${node.model || 'N/A'}</div>
-            <div>SNR: ${snr}</div>
-            <div>Hops: ${hops}</div>
-            <div>Last Heard: ${node.last_heard || 'N/A'}</div>
-            <div>Lat: ${node.lat}</div>
-            <div>Lon: ${node.lon}</div>
-          </div>
-        `);
+      const bounds = [];
 
-        bounds.push([node.lat, node.lon]);
+      nodes.forEach(node => {
+        if (typeof node.lat === 'number' && typeof node.lon === 'number') {
+          const color = markerColor(node.hops);
+          const marker = L.circleMarker([node.lat, node.lon], {
+            radius: 7,
+            color: color,
+            fillColor: color,
+            fillOpacity: 0.75,
+            weight: 1
+          });
+
+          const snr = node.snr === null || node.snr === undefined ? 'N/A' : node.snr;
+          const hops = node.hops === null || node.hops === undefined ? 'N/A' : node.hops;
+
+          marker.bindPopup(`
+            <div style="font-family: monospace; min-width: 180px;">
+              <div style="font-weight: bold; margin-bottom: 6px;">${node.name || 'Unknown Node'}</div>
+              <div>ID: ${node.id || 'N/A'}</div>
+              <div>Model: ${node.model || 'N/A'}</div>
+              <div>SNR: ${snr}</div>
+              <div>Hops: ${hops}</div>
+              <div>Last Heard: ${node.last_heard || 'N/A'}</div>
+              <div>Lat: ${node.lat}</div>
+              <div>Lon: ${node.lon}</div>
+            </div>
+          `);
+
+          marker.addTo(mapLayerGroup);
+          bounds.push([node.lat, node.lon]);
+        }
+      });
+
+      if (!hasFitBounds && bounds.length > 0) {
+        map.fitBounds(bounds, { padding: [30, 30] });
+        hasFitBounds = true;
+      } else if (preserveView) {
+        map.setView(currentCenter, currentZoom, { animate: false });
       }
-    });
-
-    if (bounds.length > 0) {
-      map.fitBounds(bounds, { padding: [30, 30] });
     }
+
+    function escapeHtml(value) {
+      return String(value ?? "")
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;")
+        .replace(/'/g, "&#039;");
+    }
+
+    function renderNodesTable(nodes) {
+      const tbody = document.getElementById('nodes-body');
+      tbody.innerHTML = nodes.map(n => `
+        <tr>
+          <td>${escapeHtml(n.name)}</td>
+          <td>${escapeHtml(n.short)}</td>
+          <td>${escapeHtml(n.id)}</td>
+          <td>${escapeHtml(n.model)}</td>
+          <td>${escapeHtml(n.snr)}</td>
+          <td>${escapeHtml(n.hops)}</td>
+          <td>${escapeHtml(n.lat_display)}</td>
+          <td>${escapeHtml(n.lon_display)}</td>
+          <td>${escapeHtml(n.last_heard)}</td>
+        </tr>
+      `).join("");
+    }
+
+    function renderMessages(messages) {
+      const container = document.getElementById('messages-feed');
+      if (!messages.length) {
+        container.innerHTML = `
+          <div class="feed-item">
+            <div class="feed-main">No messages captured yet in this web session.</div>
+            <div class="feed-sub">Keep the console running and incoming traffic will appear here.</div>
+          </div>
+        `;
+        return;
+      }
+
+      container.innerHTML = messages.map(m => `
+        <div class="feed-item">
+          <div class="feed-time">${escapeHtml(m.time)}</div>
+          <div class="feed-main">${escapeHtml(m.text)}</div>
+          <div class="feed-sub">From: ${escapeHtml(m.from_name)} | Channel: ${escapeHtml(m.channel)} | Type: ${escapeHtml(m.kind)}</div>
+        </div>
+      `).join("");
+    }
+
+    function renderEvents(events) {
+      const container = document.getElementById('events-feed');
+      if (!events.length) {
+        container.innerHTML = `
+          <div class="feed-item">
+            <div class="feed-main">No recent events in memory.</div>
+          </div>
+        `;
+        return;
+      }
+
+      container.innerHTML = events.map(e => `
+        <div class="feed-item">
+          <div class="feed-time">${escapeHtml(e.time)}</div>
+          <div class="feed-main">${escapeHtml(e.title)}</div>
+          ${e.detail ? `<div class="feed-sub">${escapeHtml(e.detail)}</div>` : ""}
+        </div>
+      `).join("");
+    }
+
+    function renderDestinationOptions(sendableNodes) {
+      const select = document.getElementById('destination');
+      const currentValue = select.value;
+
+      const options = [
+        `<option value="broadcast">Broadcast to channel</option>`,
+        ...sendableNodes.map(n =>
+          `<option value="${escapeHtml(n.id)}">${escapeHtml(n.name)} (${escapeHtml(n.short)})</option>`
+        )
+      ];
+
+      select.innerHTML = options.join("");
+
+      const found = Array.from(select.options).some(o => o.value === currentValue);
+      if (found) {
+        select.value = currentValue;
+      } else {
+        select.value = "broadcast";
+      }
+    }
+
+    function updateStats(stats) {
+      document.getElementById('stat-total-nodes').textContent = stats.total_nodes;
+      document.getElementById('stat-direct-nodes').textContent = stats.direct_nodes;
+      document.getElementById('stat-best-snr').textContent = stats.best_snr;
+      document.getElementById('stat-mapped-nodes').textContent = stats.mapped_nodes;
+      document.getElementById('stat-recent-messages').textContent = stats.recent_messages;
+    }
+
+    function updateHeader(state) {
+      document.getElementById('subline').textContent =
+        `RADIO LINK ${state.connected ? 'ONLINE' : 'OFFLINE'} :: PORT ${state.port} :: REFRESH ${state.refreshed}`;
+      document.getElementById('radio-status').textContent =
+        state.connected ? 'CONNECTED TO RADIO' : 'RADIO OFFLINE';
+    }
+
+    async function refreshState() {
+      try {
+        const response = await fetch('/api/state', { cache: 'no-store' });
+        if (!response.ok) return;
+        const state = await response.json();
+
+        updateHeader(state);
+        updateStats(state.stats);
+        renderNodesTable(state.nodes);
+        renderMessages(state.messages);
+        renderEvents(state.events);
+        renderDestinationOptions(state.sendable_nodes);
+        renderMap(state.map_nodes, true);
+      } catch (err) {
+        console.error('Refresh failed', err);
+      }
+    }
+
+    renderMap(initialMapNodes, false);
+    setInterval(refreshState, 10000);
   </script>
 </body>
 </html>
@@ -629,11 +766,11 @@ def safe_datetime(ts):
 def get_iface():
     global iface
     with iface_lock:
-      if iface is None:
-          add_event("RADIO LINK", f"Opening serial interface on {PORT}")
-          iface = SerialInterface(PORT)
-          add_event("RADIO LINK", "Serial interface connected")
-      return iface
+        if iface is None:
+            add_event("RADIO LINK", f"Opening serial interface on {PORT}")
+            iface = SerialInterface(PORT)
+            add_event("RADIO LINK", "Serial interface connected")
+        return iface
 
 
 def packet_handler(packet, interface):
@@ -687,8 +824,7 @@ def background_health():
         time.sleep(30)
 
 
-@app.route("/")
-def index():
+def build_state():
     connected = False
     rows = []
     sendable = []
@@ -748,7 +884,7 @@ def index():
                 })
 
     except Exception as exc:
-        add_event("INDEX ERROR", str(exc))
+        add_event("STATE ERROR", str(exc))
 
     rows.sort(key=lambda x: (x["name"] or "").lower())
     sendable.sort(key=lambda x: (x["name"] or "").lower())
@@ -759,12 +895,9 @@ def index():
 
     best_snr_value = None
     for r in rows:
-        try:
-            if isinstance(r["snr"], (int, float)):
-                if best_snr_value is None or r["snr"] > best_snr_value:
-                    best_snr_value = r["snr"]
-        except Exception:
-            pass
+        if isinstance(r["snr"], (int, float)):
+            if best_snr_value is None or r["snr"] > best_snr_value:
+                best_snr_value = r["snr"]
 
     best_snr = f"{best_snr_value} dB" if best_snr_value is not None else "N/A"
 
@@ -776,18 +909,28 @@ def index():
         "recent_messages": len(recent_messages),
     }
 
-    return render_template_string(
-        HTML,
-        port=PORT,
-        connected=connected,
-        refreshed=now_str(),
-        nodes=rows,
-        sendable_nodes=sendable,
-        messages=recent_messages[:],
-        events=recent_events[:20],
-        stats=stats,
-        map_nodes=map_nodes,
-    )
+    return {
+        "port": PORT,
+        "connected": connected,
+        "refreshed": now_str(),
+        "nodes": rows,
+        "sendable_nodes": sendable,
+        "messages": recent_messages[:],
+        "events": recent_events[:20],
+        "stats": stats,
+        "map_nodes": map_nodes,
+    }
+
+
+@app.route("/")
+def index():
+    state = build_state()
+    return render_template_string(HTML, **state)
+
+
+@app.route("/api/state")
+def api_state():
+    return jsonify(build_state())
 
 
 @app.route("/send", methods=["POST"])
