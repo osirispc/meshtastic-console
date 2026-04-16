@@ -497,6 +497,8 @@ HTML = r"""
 
     let mapLayerGroup = L.layerGroup().addTo(map);
     let hasFitBounds = false;
+    let highlightedNodeId = null;
+    let highlightUntil = 0;
 
     function markerColor(hops) {
       if (hops === 0) return '#75ff9b';
@@ -519,16 +521,22 @@ HTML = r"""
       const currentZoom = map.getZoom();
       mapLayerGroup.clearLayers();
       const bounds = [];
+      const now = Date.now();
 
       nodes.forEach(node => {
         if (typeof node.lat === 'number' && typeof node.lon === 'number') {
-          const color = markerColor(node.hops);
+          const baseColor = markerColor(node.hops);
+          const isHighlighted =
+            highlightedNodeId &&
+            node.id === highlightedNodeId &&
+            now < highlightUntil;
+
           const marker = L.circleMarker([node.lat, node.lon], {
-            radius: 7,
-            color: color,
-            fillColor: color,
-            fillOpacity: 0.75,
-            weight: 1
+            radius: isHighlighted ? 12 : 7,
+            color: isHighlighted ? '#ffffff' : baseColor,
+            fillColor: isHighlighted ? '#ff4d4d' : baseColor,
+            fillOpacity: isHighlighted ? 0.95 : 0.75,
+            weight: isHighlighted ? 3 : 1
           });
 
           const snr = node.snr === null || node.snr === undefined ? 'N/A' : node.snr;
@@ -544,10 +552,16 @@ HTML = r"""
               <div>Last Heard: ${escapeHtml(node.last_heard || 'N/A')}</div>
               <div>Lat: ${escapeHtml(node.lat)}</div>
               <div>Lon: ${escapeHtml(node.lon)}</div>
+              ${isHighlighted ? `<div style="margin-top:6px;color:#ff9b9b;font-weight:bold;">RECENT TRANSMITTER</div>` : ``}
             </div>
           `);
 
           marker.addTo(mapLayerGroup);
+
+          if (isHighlighted) {
+            marker.openPopup();
+          }
+
           bounds.push([node.lat, node.lon]);
         }
       });
@@ -732,6 +746,27 @@ HTML = r"""
       }
     }
 
+    async function refreshLive() {
+      try {
+        const response = await fetch('/api/live', { cache: 'no-store' });
+        if (!response.ok) return;
+        const live = await response.json();
+
+        renderMessages(live.messages);
+        renderHistory(live.history_messages);
+        renderEvents(live.events);
+        renderEventHistory(live.history_events);
+
+        if (live.latest_inbound_from_id) {
+          highlightedNodeId = live.latest_inbound_from_id;
+          highlightUntil = Date.now() + 15000;
+          refreshState();
+        }
+      } catch (err) {
+        console.error('Live refresh failed', err);
+      }
+    }
+
     function renderInitial(state) {
       updateHeader(state);
       updateStats(state.stats);
@@ -746,45 +781,8 @@ HTML = r"""
     }
 
     renderInitial(initialState);
-    async function refreshLive() {
-      try {
-        const response = await fetch('/api/live', { cache: 'no-store' });
-        if (!response.ok) return;
-        const live = await response.json();
-
-        renderMessages(live.messages);
-        renderHistory(live.history_messages);
-        renderEvents(live.events);
-        renderEventHistory(live.history_events);
-      } catch (err) {
-        console.error('Live refresh failed', err);
-      }
-    }
-
-setInterval(refreshLive, 3000);
-setInterval(refreshState, 10000);
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+    setInterval(refreshLive, 3000);
+    setInterval(refreshState, 10000);
   </script>
 </body>
 </html>
@@ -902,32 +900,27 @@ def should_record_sighting(previous, current):
     if previous is None:
         return True
 
-    prev_time = parse_dt(previous["updated_at"])
+    prev_time = parse_dt(previous.get("updated_at"))
     now_time = datetime.now()
     if prev_time is None:
         return True
 
     age_seconds = (now_time - prev_time).total_seconds()
 
-    prev_hops = str(previous["hops"])
-    curr_hops = str(current["hops"])
-    if prev_hops != curr_hops:
+    if str(previous.get("hops")) != str(current.get("hops")):
         return True
 
-    prev_lat = str(previous["latitude"])
-    curr_lat = str(current["latitude"])
-    prev_lon = str(previous["longitude"])
-    curr_lon = str(current["longitude"])
-    if prev_lat != curr_lat or prev_lon != curr_lon:
+    if str(previous.get("latitude")) != str(current.get("latitude")):
         return True
 
-    prev_last_heard = str(previous["last_heard"])
-    curr_last_heard = str(current["last_heard"])
-    if prev_last_heard != curr_last_heard:
+    if str(previous.get("longitude")) != str(current.get("longitude")):
         return True
 
-    prev_snr = parse_float(previous["snr"])
-    curr_snr = parse_float(current["snr"])
+    if str(previous.get("last_heard")) != str(current.get("last_heard")):
+        return True
+
+    prev_snr = parse_float(previous.get("snr"))
+    curr_snr = parse_float(current.get("snr"))
     if prev_snr is not None and curr_snr is not None:
         if abs(curr_snr - prev_snr) >= SNR_CHANGE_THRESHOLD:
             return True
@@ -1030,24 +1023,14 @@ def record_node_sighting_if_needed(node_row):
 
     previous = db_get_latest_node(node_id)
     current = {
-        "id": node_id,
-        "name": str(node_row["name"]),
-        "short": str(node_row["short"]),
-        "model": str(node_row["model"]),
-        "snr": str(node_row["snr"]),
         "hops": str(node_row["hops"]),
         "latitude": str(node_row["lat_display"]),
         "longitude": str(node_row["lon_display"]),
         "last_heard": str(node_row["last_heard"]),
+        "snr": str(node_row["snr"]),
     }
 
-    if should_record_sighting(previous, {
-        "hops": current["hops"],
-        "latitude": current["latitude"],
-        "longitude": current["longitude"],
-        "last_heard": current["last_heard"],
-        "snr": current["snr"],
-    } if previous else current):
+    if should_record_sighting(previous, current):
         db_insert_node_sighting(node_row)
 
     db_upsert_latest_node(node_row)
@@ -1131,11 +1114,12 @@ def add_event(title, detail=""):
     db_insert_event(title, detail)
 
 
-def add_message(text, from_name="UNKNOWN", channel="N/A", kind="TEXT", persist=True):
+def add_message(text, from_name="UNKNOWN", channel="N/A", kind="TEXT", persist=True, from_id="UNKNOWN"):
     entry = {
         "time": now_str(),
         "text": text,
         "from_name": from_name,
+        "from_id": from_id,
         "channel": channel,
         "kind": kind,
     }
@@ -1194,6 +1178,7 @@ def packet_handler(packet, interface):
             add_message(
                 text=text or "<empty>",
                 from_name=from_name,
+                from_id=from_id,
                 channel=str(packet.get("channel", 0)),
                 kind="INBOUND_TEXT",
                 persist=True,
@@ -1204,6 +1189,7 @@ def packet_handler(packet, interface):
             add_message(
                 text=text,
                 from_name=from_name,
+                from_id=from_id,
                 channel=str(packet.get("channel", 0)),
                 kind=str(portnum),
                 persist=True,
@@ -1314,9 +1300,9 @@ def build_state():
 
     best_snr_value = None
     for r in rows:
-        if isinstance(r["snr"], (int, float)):
-            if best_snr_value is None or r["snr"] > best_snr_value:
-                best_snr_value = r["snr"]
+      if isinstance(r["snr"], (int, float)):
+          if best_snr_value is None or r["snr"] > best_snr_value:
+              best_snr_value = r["snr"]
 
     best_snr = f"{best_snr_value} dB" if best_snr_value is not None else "N/A"
 
@@ -1362,48 +1348,49 @@ def api_state():
     return jsonify(build_state())
 
 
-
-
-
-
-
-
 @app.route("/api/live")
 def api_live():
     state = build_state()
+    latest_message = state["messages"][0] if state["messages"] else None
+    latest_inbound_from_id = None
+
+    if latest_message and str(latest_message.get("kind", "")).startswith("INBOUND"):
+        latest_inbound_from_id = latest_message.get("from_id")
+
     return jsonify({
         "messages": state["messages"],
         "history_messages": state["history_messages"],
         "events": state["events"],
         "history_events": state["history_events"],
         "refreshed": state["refreshed"],
+        "latest_inbound_from_id": latest_inbound_from_id,
     })
 
 
-
-    
-
 @app.route("/test_inbound")
 def test_inbound():
+    state = build_state()
+    map_nodes = state.get("map_nodes", [])
+    if map_nodes:
+        node = map_nodes[0]
+        from_name = node.get("name") or "TEST_NODE"
+        from_id = node.get("id") or "!TESTNODE"
+    else:
+        from_name = "TEST_NODE"
+        from_id = "!TESTNODE"
+
     text = "SIMULATED: Cyberdeck, do you copy?"
-    from_name = "TEST_NODE"
 
     add_message(
         text=text,
         from_name=from_name,
+        from_id=from_id,
         channel="0",
         kind="INBOUND_TEXT",
         persist=True,
     )
     add_event("MESSAGE RECEIVED", f"{from_name}: {text}")
-    return {"status": "ok", "message": text}
-
-
-
-
-
-
-
+    return {"status": "ok", "message": text, "from_id": from_id}
 
 
 @app.route("/send", methods=["POST"])
@@ -1424,6 +1411,7 @@ def send_message():
             add_message(
                 text=message,
                 from_name="CYBERDECK",
+                from_id="!CYBERDECK",
                 channel="0",
                 kind="OUTBOUND_BROADCAST",
                 persist=True,
@@ -1434,6 +1422,7 @@ def send_message():
             add_message(
                 text=message,
                 from_name="CYBERDECK",
+                from_id="!CYBERDECK",
                 channel="DM",
                 kind=f"OUTBOUND_DIRECT:{destination}",
                 persist=True,
@@ -1453,5 +1442,3 @@ if __name__ == "__main__":
     health_thread.start()
 
     app.run(host="0.0.0.0", port=WEB_PORT, debug=False)
-
- 
