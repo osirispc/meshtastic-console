@@ -405,6 +405,11 @@ HTML = r"""
         <div class="map-note">
           Nodes with valid coordinates are plotted here. Some mesh nodes do not publish position, and some positions may be stale.
         </div>
+        <div style="margin-top:10px;">
+          <button id="toggle-autocenter" class="btn" type="button" style="padding:8px 12px;">
+            AUTO-CENTER: OFF
+         </button>
+        </div>
       </div>
 
       <div class="panel right">
@@ -499,6 +504,7 @@ HTML = r"""
     let hasFitBounds = false;
     let highlightedNodeId = null;
     let highlightUntil = 0;
+    let autoCenterOnMessage = false;
 
     function markerColor(hops) {
       if (hops === 0) return '#75ff9b';
@@ -531,11 +537,15 @@ HTML = r"""
             node.id === highlightedNodeId &&
             now < highlightUntil;
 
+          const pulsePhase = isHighlighted ? Math.sin(Date.now() / 180) : 0;
+          const pulseRadius = isHighlighted ? (11 + ((pulsePhase + 1) * 2.5)) : 7;
+          const pulseOpacity = isHighlighted ? (0.70 + ((pulsePhase + 1) * 0.10)) : 0.75;
+
           const marker = L.circleMarker([node.lat, node.lon], {
-            radius: isHighlighted ? 12 : 7,
+            radius: pulseRadius,
             color: isHighlighted ? '#ffffff' : baseColor,
             fillColor: isHighlighted ? '#ff4d4d' : baseColor,
-            fillOpacity: isHighlighted ? 0.95 : 0.75,
+            fillOpacity: pulseOpacity,
             weight: isHighlighted ? 3 : 1
           });
 
@@ -757,11 +767,30 @@ HTML = r"""
         renderEvents(live.events);
         renderEventHistory(live.history_events);
 
-        if (live.latest_inbound_from_id) {
-          highlightedNodeId = live.latest_inbound_from_id;
-          highlightUntil = Date.now() + 15000;
-          refreshState();
+  if (live.latest_inbound_from_id) {
+    highlightedNodeId = live.latest_inbound_from_id;
+    highlightUntil = Date.now() + 15000;
+
+    if (autoCenterOnMessage) {
+      const stateResponse = await fetch('/api/state', { cache: 'no-store' });
+      if (stateResponse.ok) {
+        const state = await stateResponse.json();
+        const targetNode = (state.map_nodes || []).find(n => n.id === highlightedNodeId);
+        if (targetNode && typeof targetNode.lat === 'number' && typeof targetNode.lon === 'number') {
+          map.setView([targetNode.lat, targetNode.lon], Math.max(map.getZoom(), 11), { animate: true });
         }
+        updateHeader(state);
+        updateStats(state.stats);
+        renderNodesTable(state.nodes);
+        renderHistory(state.history_messages);
+        renderSightings(state.history_sightings);
+        renderDestinationOptions(state.sendable_nodes);
+        renderMap(state.map_nodes, true);
+      }
+    } else {
+      refreshState();
+    }
+  }
       } catch (err) {
         console.error('Live refresh failed', err);
       }
@@ -779,10 +808,22 @@ HTML = r"""
       renderDestinationOptions(state.sendable_nodes);
       renderMap(state.map_nodes, false);
     }
+  const btn = document.getElementById('toggle-autocenter');
+  if (btn) {
+    btn.addEventListener('click', () => {
+      autoCenterOnMessage = !autoCenterOnMessage;
+      btn.textContent = `AUTO-CENTER: ${autoCenterOnMessage ? 'ON' : 'OFF'}`;
+    });
+}
 
     renderInitial(initialState);
     setInterval(refreshLive, 3000);
     setInterval(refreshState, 10000);
+    setInterval(() => {
+      if (highlightedNodeId && Date.now() < highlightUntil) {
+        refreshState();
+      }
+    }, 700);
   </script>
 </body>
 </html>
